@@ -40,7 +40,7 @@ use ark_relations::gr1cs::{ConstraintSystemRef, SynthesisError};
 
 use super::permutation::{DirectPermutation, PermutationBackend, State};
 use super::{DELIM_KECCAK, RATE};
-use crate::bytes::{assert_zero_outside, prefix_mask_exact, to_fields};
+use crate::bytes::{assert_zero_outside, pack_bytes_16, prefix_mask_exact, to_fields};
 
 /// A byte as 8 boolean signals, least-significant bit first.
 ///
@@ -252,12 +252,17 @@ pub fn keccak256_var_with<F: PrimeField, B: PermutationBackend<F>>(
 /// when [`Self::byte`] reads it. The length is private but confined to
 /// `(blocks - 1) * RATE..blocks * RATE`, so the final block is fixed and only
 /// its padding is checked, about four constraints per byte.
+/// [`Self::new_spanning`] widens that to the last two blocks.
 pub struct AbsorbedMessage<F: PrimeField> {
     /// Each permutation's input state.
     inputs: Vec<State<F>>,
     /// The state each block was absorbed into; all zero for the first.
     before: Vec<State<F>>,
-    pub digest: [Byte<F>; 32],
+    /// The digest after the last block.
+    digest: [Byte<F>; 32],
+    /// For a spanning message: whether it ends one block early, and the
+    /// digest in that case.
+    early: Option<(Boolean<F>, [Byte<F>; 32])>,
 }
 
 impl<F: PrimeField> AbsorbedMessage<F> {
@@ -278,12 +283,68 @@ impl<F: PrimeField> AbsorbedMessage<F> {
         Self::absorb(cs, &padded, tail, backend)
     }
 
+    /// Hashes `message` ending in either of the last two of `blocks` blocks.
+    /// All `blocks` permutations run; a message ending one block early takes
+    /// its digest from the state before the last. A message shorter than
+    /// `(blocks - 2) * RATE` leaves the system unsatisfied.
+    ///
+    /// When the message ends early, [`Self::byte`] past it reads unconstrained
+    /// witness bits.
+    pub fn new_spanning<B: PermutationBackend<F>>(
+        cs: ConstraintSystemRef<F>,
+        message: &[u8],
+        blocks: usize,
+        backend: &mut B,
+    ) -> Result<Self, SynthesisError> {
+        assert!(blocks >= 2, "spanning needs two candidate final blocks");
+        assert!(
+            message.len() < blocks * RATE,
+            "message exceeds {blocks} blocks"
+        );
+        let early = message.len() < (blocks - 1) * RATE;
+        let last = if early { blocks - 1 } else { blocks };
+        let mut padded = message.to_vec();
+        padded.resize(blocks * RATE, 0);
+        padded[message.len()] ^= DELIM_KECCAK;
+        padded[last * RATE - 1] ^= 0x80;
+        let tail = F::from(message.len() as u64) - F::from(((last - 1) * RATE) as u64);
+        Self::absorb_spanning(cs, &padded, tail, early, backend)
+    }
+
+    /// Absorbs `padded` as given and checks it is a message ending `tail`
+    /// bytes into the second-to-last block if `early`, else the last.
+    fn absorb_spanning<B: PermutationBackend<F>>(
+        cs: ConstraintSystemRef<F>,
+        padded: &[u8],
+        tail: F,
+        early: bool,
+        backend: &mut B,
+    ) -> Result<Self, SynthesisError> {
+        let early = Boolean::new_witness(cs.clone(), || Ok(early))?;
+        let mut hash = Self::absorb_blocks(&cs, padded, backend)?;
+        let short = squeeze_256(&hash.before[hash.inputs.len() - 1]);
+        hash.early = Some((early, short));
+        hash.enforce_padding(&Self::tail_mask(&cs, tail)?)?;
+        Ok(hash)
+    }
+
     /// Absorbs `padded` as given and checks it is a message ending `tail`
     /// bytes into the final block, padded.
     fn absorb<B: PermutationBackend<F>>(
         cs: ConstraintSystemRef<F>,
         padded: &[u8],
         tail: F,
+        backend: &mut B,
+    ) -> Result<Self, SynthesisError> {
+        let hash = Self::absorb_blocks(&cs, padded, backend)?;
+        hash.enforce_padding(&Self::tail_mask(&cs, tail)?)?;
+        Ok(hash)
+    }
+
+    /// Witnesses each block of `padded` into the state and permutes.
+    fn absorb_blocks<B: PermutationBackend<F>>(
+        cs: &ConstraintSystemRef<F>,
+        padded: &[u8],
         backend: &mut B,
     ) -> Result<Self, SynthesisError> {
         let blocks = padded.len() / RATE;
@@ -305,23 +366,28 @@ impl<F: PrimeField> AbsorbedMessage<F> {
             st = backend.permute(input.clone())?;
             inputs.push(input);
         }
-        let hash = Self {
+        Ok(Self {
             digest: squeeze_256(&st),
             inputs,
             before,
-        };
-        hash.enforce_padding(&FpVar::new_witness(cs, || Ok(tail))?)?;
-        Ok(hash)
+            early: None,
+        })
     }
 
-    /// Requires every final-block byte from `tail` on to be the padding: the
-    /// delimiter at `tail`, `0x80` in the last byte, zero elsewhere.
-    fn enforce_padding(&self, tail: &FpVar<F>) -> Result<(), SynthesisError> {
-        // The last byte is never message, so the mask stops one short.
-        let sel = prefix_mask_exact(tail, RATE - 1)?;
+    /// `[j < tail]` for each byte of a final block. The last byte is never
+    /// message, so the mask stops one short.
+    fn tail_mask(cs: &ConstraintSystemRef<F>, tail: F) -> Result<Vec<Boolean<F>>, SynthesisError> {
+        prefix_mask_exact(&FpVar::new_witness(cs.clone(), || Ok(tail))?, RATE - 1)
+    }
+
+    /// Requires the final block from the mask's falling edge on to be the
+    /// padding: the delimiter at the edge, `0x80` in the last byte, zero
+    /// elsewhere. For a spanning message the final block is chosen by
+    /// `early`, which costs two selections per byte and leaves the other
+    /// candidate unchecked.
+    fn enforce_padding(&self, sel: &[Boolean<F>]) -> Result<(), SynthesisError> {
         let kept = |j: usize| sel.get(j).map_or(FpVar::zero(), |s| FpVar::from(s.clone()));
         let last = self.inputs.len() - 1;
-        let (absorbed, prior) = (&self.inputs[last], &self.before[last]);
         for j in 0..RATE {
             let past = FpVar::one() - kept(j);
             // The mask is a prefix, so its falling edge is linear.
@@ -329,23 +395,52 @@ impl<F: PrimeField> AbsorbedMessage<F> {
                 0 => past.clone(),
                 _ => kept(j - 1) - kept(j),
             };
-            let pad = if j == RATE - 1 { 0x80u8 } else { 0 };
-            let (lane, at) = (j / 8, (j % 8) * 8);
-            // Zero exactly when the absorbed byte is the prior state XOR `pad`.
-            let mut diff = FpVar::zero();
-            for k in 0..8 {
-                let bit = prior[lane][at + k].clone();
-                let want = if (pad >> k) & 1 == 1 { !bit } else { bit };
-                diff += (FpVar::from(absorbed[lane][at + k].clone()) - FpVar::from(want))
-                    * F::from(1u64 << k);
+            let (mut diff, mut prior0) = self.padding_byte(last, j);
+            if let Some((early, _)) = &self.early {
+                let (early_diff, early_prior0) = self.padding_byte(last - 1, j);
+                diff = early.select(&early_diff, &diff)?;
+                prior0 = early.select(&early_prior0, &prior0)?;
             }
             // At the delimiter bit 0 flips instead: absorbed minus prior is
             // `1 - 2 * prior`, which no combination of the higher bits forms.
-            let prior0 = FpVar::from(prior[lane][at].clone());
             let flip = &delim - (&delim * &prior0).double()?;
             past.mul_equals(&diff, &flip)?;
         }
         Ok(())
+    }
+
+    /// For byte `j` of block `block`: a linear form that is zero exactly when
+    /// the absorbed byte is the prior state XOR its padding, and the prior
+    /// state's bit 0.
+    fn padding_byte(&self, block: usize, j: usize) -> (FpVar<F>, FpVar<F>) {
+        let (absorbed, prior) = (&self.inputs[block], &self.before[block]);
+        let pad = if j == RATE - 1 { 0x80u8 } else { 0 };
+        let (lane, at) = (j / 8, (j % 8) * 8);
+        let mut diff = FpVar::zero();
+        for k in 0..8 {
+            let bit = prior[lane][at + k].clone();
+            let want = if (pad >> k) & 1 == 1 { !bit } else { bit };
+            diff += (FpVar::from(absorbed[lane][at + k].clone()) - FpVar::from(want))
+                * F::from(1u64 << k);
+        }
+        (diff, FpVar::from(prior[lane][at].clone()))
+    }
+
+    /// The digest as two 128-bit halves, high first. A spanning message
+    /// selects between its two candidate digests after packing, two
+    /// constraints rather than one per bit.
+    pub fn digest_halves(&self) -> Result<[FpVar<F>; 2], SynthesisError> {
+        let pack = |digest: &[Byte<F>; 32]| -> Result<[FpVar<F>; 2], SynthesisError> {
+            let bytes: Vec<_> = digest.iter().map(|b| UInt8::from_bits_le(b)).collect();
+            Ok([pack_bytes_16(&bytes[..16])?, pack_bytes_16(&bytes[16..])?])
+        };
+        let mut halves = pack(&self.digest)?;
+        if let Some((early, short)) = &self.early {
+            for (half, short) in halves.iter_mut().zip(pack(short)?) {
+                *half = early.select(&short, half)?;
+            }
+        }
+        Ok(halves)
     }
 
     /// Message byte `i`: free in the first block, eight constraints after.
@@ -630,12 +725,139 @@ mod tests {
         assert!(!forged(|p, _| p[2 * RATE - 1] = 0), "accepted a missing final bit");
     }
 
+    /// A digest as the two halves `digest_halves` packs it into.
+    fn native_halves(digest: [u8; 32]) -> [Fr; 2] {
+        let half = |b: &[u8]| {
+            b.iter().fold(Fr::from(0u64), |acc, &x| {
+                acc * Fr::from(256u64) + Fr::from(x)
+            })
+        };
+        [half(&digest[..16]), half(&digest[16..])]
+    }
+
+    fn spanning(data: &[u8], blocks: usize) -> (bool, [Fr; 2], Vec<u8>) {
+        let cs = ConstraintSystem::<Fr>::new_ref();
+        let hash = AbsorbedMessage::new_spanning(cs.clone(), data, blocks, &mut DirectPermutation)
+            .unwrap();
+        let halves = hash.digest_halves().unwrap().map(|h| h.value().unwrap());
+        let read = data.len().min((blocks - 2) * RATE);
+        let bytes = (0..read).map(|i| hash.byte(i).value().unwrap()).collect();
+        (cs.is_satisfied().unwrap(), halves, bytes)
+    }
+
+    #[test]
+    fn spanning_matches_native_ending_in_either_final_block() {
+        // Both ends of each candidate block, the Prague and Amsterdam header
+        // sizes, and the delimiter meeting 0x80 in each.
+        for len in [4 * RATE, 643, 5 * RATE - 1, 5 * RATE, 690, 6 * RATE - 1] {
+            let data = message(len);
+            let (ok, halves, bytes) = spanning(&data, 6);
+            assert!(ok, "rejected a {len} byte message");
+            assert_eq!(
+                halves,
+                native_halves(mirage_encoding::keccak256(&data)),
+                "digest of {len} bytes"
+            );
+            assert_eq!(
+                bytes,
+                data[..bytes.len()],
+                "bytes read back from {len} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn spanning_rejects_a_message_short_of_both_final_blocks() {
+        assert!(
+            !spanning(&message(4 * RATE - 1), 6).0,
+            "accepted a four-block message"
+        );
+    }
+
+    /// A `len`-byte message padded into three blocks, ending in the second
+    /// block if `early`, with the edit applied before absorbing.
+    fn forged_spanning(
+        len: usize,
+        early: bool,
+        edit: impl FnOnce(&mut Vec<u8>, &mut i64, &mut bool),
+    ) -> bool {
+        let last = if early { 2 } else { 3 };
+        let mut padded = message(len);
+        padded.resize(3 * RATE, 0);
+        padded[len] ^= DELIM_KECCAK;
+        padded[last * RATE - 1] ^= 0x80;
+        let mut tail = len as i64 - ((last - 1) * RATE) as i64;
+        let mut claim = early;
+        edit(&mut padded, &mut tail, &mut claim);
+        let tail = if tail < 0 {
+            -Fr::from(-tail as u64)
+        } else {
+            Fr::from(tail as u64)
+        };
+        let cs = ConstraintSystem::<Fr>::new_ref();
+        let _ = AbsorbedMessage::absorb_spanning(
+            cs.clone(),
+            &padded,
+            tail,
+            claim,
+            &mut DirectPermutation,
+        )
+        .unwrap();
+        cs.is_satisfied().unwrap()
+    }
+
+    #[test]
+    fn spanning_rejects_forged_padding_and_final_block() {
+        for early in [true, false] {
+            let len = if early { RATE + 40 } else { 2 * RATE + 40 };
+            assert!(
+                forged_spanning(len, early, |_, _, _| {}),
+                "rejected genuine early={early}"
+            );
+            assert!(
+                !forged_spanning(len, early, |_, _, c| *c = !*c),
+                "accepted the wrong final block, early={early}"
+            );
+            assert!(
+                !forged_spanning(len, early, |_, t, c| {
+                    *c = !*c;
+                    *t += if early { -(RATE as i64) } else { RATE as i64 };
+                }),
+                "accepted a shifted final block, early={early}"
+            );
+            assert!(
+                !forged_spanning(len, early, |_, t, _| *t += 1),
+                "accepted a long tail"
+            );
+            assert!(
+                !forged_spanning(len, early, |p, _, _| p[len + 1] = 0x01),
+                "accepted a byte after the delimiter, early={early}"
+            );
+        }
+        // The early path leaves the last block free, but nothing earlier.
+        assert!(forged_spanning(RATE + 40, true, |p, _, _| p
+            [2 * RATE + 3] =
+            0x55));
+        assert!(!forged_spanning(RATE + 40, true, |p, _, _| p
+            [2 * RATE - 1] =
+            0));
+    }
+
     #[test]
     fn absorbed_cost() {
         let cs = ConstraintSystem::<Fr>::new_ref();
         let mut batch = Recorder;
         let _ = AbsorbedMessage::new(cs.clone(), &message(640), 5, &mut batch).unwrap();
-        println!("absorbed five-block message: {} constraints", cs.num_constraints());
+        println!(
+            "absorbed five-block message: {} constraints",
+            cs.num_constraints()
+        );
+        let cs = ConstraintSystem::<Fr>::new_ref();
+        let _ = AbsorbedMessage::new_spanning(cs.clone(), &message(640), 6, &mut batch).unwrap();
+        println!(
+            "spanning six-block message: {} constraints",
+            cs.num_constraints()
+        );
     }
 
     /// Allocates outputs without constraining them, as a batched backend does.

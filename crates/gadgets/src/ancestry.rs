@@ -26,8 +26,10 @@
 //!
 //! # Cost
 //!
-//! Each header is an [`AbsorbedMessage`] of exactly `header_bytes / RATE + 1`
-//! blocks, so a header must be at least `(header_bytes / RATE) * RATE` bytes.
+//! Each header is an [`AbsorbedMessage`] of `header_bytes / RATE + 1` blocks
+//! that may end in either of the last two, so a header must be at least
+//! `(header_bytes / RATE - 1) * RATE` bytes. A fork that appends header fields
+//! can push a header across a block boundary, and the chain mixes both sides.
 //! A chain slot materializes only `parentHash`, which lies in the first block
 //! and is free; only the transaction header's parsed fields cost XORs. Hashes
 //! are compared as two packed 128-bit halves.
@@ -58,7 +60,7 @@ pub struct Bounds {
 impl Bounds {
     /// Header lengths this shape can hash.
     pub fn header_range(&self) -> core::ops::RangeInclusive<usize> {
-        (self.header_bytes / RATE) * RATE..=self.header_bytes
+        (self.header_bytes / RATE).saturating_sub(1) * RATE..=self.header_bytes
     }
 
     fn blocks(&self) -> usize {
@@ -123,7 +125,7 @@ fn verify_chain<F: PrimeField, B: PermutationBackend<F>>(
     let mut digests = Vec::with_capacity(max);
     let mut active = Vec::with_capacity(max);
     for i in 0..max {
-        let slot = AbsorbedMessage::new(
+        let slot = AbsorbedMessage::new_spanning(
             cs.clone(),
             w.links.get(i).copied().unwrap_or(&blank),
             bounds.blocks(),
@@ -141,10 +143,10 @@ fn verify_chain<F: PrimeField, B: PermutationBackend<F>>(
                 .conditional_enforce_equal(&FpVar::constant(F::from(want)), &active[i])?;
         }
         parents.push(halves(&(4..36).map(|k| slot.byte(k)).collect::<Vec<_>>())?);
-        digests.push(halves(&digest_bytes(&slot))?);
+        digests.push(slot.digest_halves()?);
     }
-    let tx = AbsorbedMessage::new(cs.clone(), w.tx, bounds.blocks(), backend)?;
-    let tx_digest = halves(&digest_bytes(&tx))?;
+    let tx = AbsorbedMessage::new_spanning(cs.clone(), w.tx, bounds.blocks(), backend)?;
+    let tx_digest = tx.digest_halves()?;
 
     // H[0] is the exact block the statement names.
     for (got, want) in digests[0].iter().zip(&halves(witness_hash)?) {
@@ -194,10 +196,6 @@ fn verify_chain<F: PrimeField, B: PermutationBackend<F>>(
     })
 }
 
-fn digest_bytes<F: PrimeField>(hash: &AbsorbedMessage<F>) -> Vec<UInt8<F>> {
-    hash.digest.iter().map(|b| UInt8::from_bits_le(b)).collect()
-}
-
 /// A 32-byte hash as two 128-bit field elements. Emits no constraints.
 fn halves<F: PrimeField>(bytes: &[UInt8<F>]) -> Result<[FpVar<F>; 2], SynthesisError> {
     Ok([pack_bytes_16(&bytes[..16])?, pack_bytes_16(&bytes[16..])?])
@@ -219,7 +217,7 @@ mod tests {
 
     fn bounds(min: usize, max: usize) -> Bounds {
         Bounds {
-            header_bytes: 679,
+            header_bytes: 815,
             min_distance: min,
             max_distance: max,
         }
@@ -359,6 +357,47 @@ mod tests {
         let mut case = Case::genuine(3);
         case.active = Some(vec![true, false, true]);
         assert!(!accepted(&case, 1, 3), "accepted a non-prefix selector");
+    }
+
+    /// `header` grown to `len` bytes by a trailing item, as a fork appending
+    /// header fields does. Keeps the two-byte long-list prefix.
+    fn lengthened(header: Vec<u8>, len: usize) -> Vec<u8> {
+        assert_eq!(header[0], 0xf9);
+        let added = len - header.len();
+        let mut body = header[3..].to_vec();
+        match added - 1 {
+            n if n < 56 => body.push(0x80 + n as u8),
+            _ => body.extend([0xb8, (added - 2) as u8]),
+        }
+        body.resize(len - 3, 0x0b);
+        [vec![0xf9, (body.len() >> 8) as u8, body.len() as u8], body].concat()
+    }
+
+    /// Headers on both sides of the five-block boundary in one chain, as on
+    /// a chain whose `extraData` varies by proposer after such a fork.
+    #[test]
+    fn accepts_headers_on_both_sides_of_a_block_boundary() {
+        let lengths = [700, 650, 815, 680, 679];
+        let mut headers = vec![lengthened(
+            header_with_parent(&[0x01; 32], &TX_ROOT, TX_NUMBER),
+            lengths[4],
+        )];
+        for k in 1..lengths.len() {
+            let parent = keccak(&headers[0]);
+            let header = header_with_parent(&parent, &[0xcd; 32], TX_NUMBER + k as u64);
+            headers.insert(0, lengthened(header, lengths[4 - k]));
+        }
+        let d = headers.len() - 1;
+        let case = Case {
+            witness_hash: keccak(&headers[0]),
+            witness_number: TX_NUMBER + d as u64,
+            headers,
+            active: None,
+        };
+        let (ok, end) = run(&case, 1, d);
+        assert!(ok, "rejected a chain mixing five- and six-block headers");
+        let root: Vec<u8> = end.receipts_root.iter().map(|b| b.value().unwrap()).collect();
+        assert_eq!(root, TX_ROOT);
     }
 
     /// The fixed block count makes a short header unprovable rather than
