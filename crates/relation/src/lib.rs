@@ -127,11 +127,12 @@ impl Default for Bounds {
             receipt_bytes: 448,
             // Measured across 100 mainnet blocks: 632 to 655 bytes, a 23-byte
             // spread driven entirely by `extraData`. A Prague header with
-            // 32-byte extraData and eight-byte integers is 670 bytes, and 679
-            // is the last length that hashes in five Keccak blocks. Every
-            // ancestry slot hashes exactly five, so headers must also be at
-            // least 544 bytes; a Prague header is at least 609.
-            header_bytes: 679,
+            // 32-byte extraData and eight-byte integers is 670 bytes. Amsterdam
+            // appends `blockAccessListHash` and `slotNumber`, 659 to 691 bytes
+            // on Sepolia, which straddles the five-block limit of 679. Each
+            // ancestry slot runs six blocks and may end in the fifth, so
+            // headers span 544 to 815 bytes on either side of the fork.
+            header_bytes: 815,
             depth: 7,
             min_distance: mirage_gadgets::bounds::MIN_WITNESS_DISTANCE,
             max_distance: mirage_gadgets::bounds::MAX_WITNESS_DISTANCE,

@@ -21,7 +21,8 @@ use crate::{from_hex, from_hex_fixed, from_hex_quantity, hash, hex_str};
 pub const TRANSFER_TOPIC0: &str =
     "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
-/// The RLP block header, in the frozen 21-field post-Prague layout.
+/// The RLP block header: the 21-field post-Prague layout, plus Amsterdam's
+/// `blockAccessListHash` and `slotNumber` when the block carries them.
 ///
 /// Field order is consensus-critical and the widths are not interchangeable:
 /// hashes are fixed-width and quantities are minimal-length big-endian, so a
@@ -39,7 +40,7 @@ pub fn encode_header(h: &Value) -> Result<Vec<u8>, String> {
 
     let extra = from_hex(f("extraData")?)?;
 
-    Ok(Item::List(vec![
+    let mut fields = vec![
         fixed("parentHash", 32)?,
         fixed("sha3Uncles", 32)?,
         fixed("miner", 20)?,
@@ -61,8 +62,12 @@ pub fn encode_header(h: &Value) -> Result<Vec<u8>, String> {
         qty("excessBlobGas")?,
         fixed("parentBeaconBlockRoot", 32)?,
         fixed("requestsHash", 32)?,
-    ])
-    .encode())
+    ];
+    if h.get("blockAccessListHash").is_some() {
+        fields.push(fixed("blockAccessListHash", 32)?);
+        fields.push(qty("slotNumber")?);
+    }
+    Ok(Item::List(fields).encode())
 }
 
 /// The receipt as it appears in the trie, EIP-2718 envelope included.
@@ -689,6 +694,17 @@ mod native_inclusion_tests {
         let header = encode_header(&block).unwrap();
         block["hash"] = json!(hex_str(&hash(&header)));
         (block, receipts)
+    }
+
+    /// Sepolia block 12264420, after Amsterdam: the two appended fields take
+    /// the header from 643 to 680 bytes, one past the five-block limit.
+    #[test]
+    fn encodes_an_amsterdam_header() {
+        let block: Value =
+            serde_json::from_str(include_str!("testdata/sepolia_amsterdam_header.json")).unwrap();
+        let header = encode_header(&block).unwrap();
+        assert_eq!(hex_str(&hash(&header)), block["hash"].as_str().unwrap());
+        assert_eq!(header.len(), 680);
     }
 
     /// The proof extracted for an index must carry that index's own transaction

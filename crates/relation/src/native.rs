@@ -113,14 +113,13 @@ impl Default for NativeBounds {
         // Value bounds sit on Keccak rate boundaries for the constructed leaf
         // (up to 11 bytes of RLP framing): 260 B transactions fit two blocks
         // and 396 B receipts three. The largest observed bare send is 122 B,
-        // its receipt 393 B (one receive log). A Prague header with 32 B
-        // extraData and eight-byte integers is 670 B; 679 B is the last length
-        // that fits five blocks.
+        // its receipt 393 B (one receive log). Headers span five or six
+        // blocks so both Prague and Amsterdam headers fit, as in `Bounds`.
         let common = Bounds {
             node_bytes: 544,
             key_bytes: 3,
             receipt_bytes: 396,
-            header_bytes: 679,
+            header_bytes: 815,
             ..Bounds::default()
         };
         Self {
