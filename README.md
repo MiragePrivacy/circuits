@@ -1,21 +1,18 @@
 # Mirage settlement circuits
 
-**Current native Keccacheck integration:** [implementation, counts, and benchmarks](NATIVE_ETH_STACK.md). The native circuit uses a 61-permutation batch padded to 64 and has 2,017,536 constraints, with both tries supporting depth seven. The direct-Keccak figures below describe the earlier baseline.
+These Rust circuits let a Mirage escrow verify delivery without seeing the payment receipt or exact transaction block. A client commits to the expected payment. The prover opens that commitment privately and proves delivery against Ethereum block data. The verifier checks two public field elements that encode the statement hash.
 
-Rust/arkworks circuits for the ZK receipt relation in
-`../docs/standalone-zk-receipt-protocol-v1.2.md`.
+- **ERC-20:** the circuit proves receipt inclusion and checks that a successful receipt contains the expected token’s `Transfer` log.
+- **Native ETH:** the circuit proves inclusion of the transaction and its successful receipt at the same transaction index, then checks the recipient and value in the transaction.
+- **Both paths:** the circuit proves ancestry from the later public witness block to the private settlement block and enforces the reservation window. Batch escrows verify one proof for each row they pay out.
 
-**Backend: Groth16 over BN254 via `ark-groth16`.** This overrides spec section
-12.1, which freezes Circom + snarkjs. `FINDINGS.md` records why, with measured
-evidence for each rejected alternative — read it before proposing a change.
+For an Ethereum stablecoin such as USDC, the payment still emits a public ERC-20 `Transfer` log with the sending address, receiving address and amount. The proof lets an escrow reimburse the node without putting the matching receipt or its log index in the collection call. The [ERC-20 escrow contract](https://github.com/MiragePrivacy/escrow/blob/01baf949900eee6e359f95470b33c4286af4f3eb/src/EscrowERC20.sol) shows which data the caller supplies and which inputs the contract checks.
 
-Status: **steps 2 and 3 complete.** The ERC-20 relation synthesizes at ~10.4M
-constraints, is satisfied by all 100 mainnet fixtures, and a real proof verifies
-through the exported Solidity verifier on-chain (4,858 bytes, ~222.7k gas). The
-native-ETH relation synthesizes at ~17.8M constraints and is satisfied by all
-100 bare-send mainnet fixtures at the compiled bounds. One thing still blocks
-it: its proving time leaks the asset kind, which spec 12.9 forbids. See "Native
-ETH" below.
+The backend is Groth16 over BN254 using arkworks. Native ETH and ERC-20 use separate keys. The verifiers and proof fixtures in this repository were generated together with the deterministic development setup used by the [ERC-20 exporter](https://github.com/MiragePrivacy/circuits/blob/52dc4a0619c6dc9684cf2a4f20319e2443b8ca3f/crates/prover/src/bin/export_verifier.rs) and [native exporter](https://github.com/MiragePrivacy/circuits/blob/52dc4a0619c6dc9684cf2a4f20319e2443b8ca3f/crates/prover/src/bin/export_native_verifier.rs). The [escrow integration](https://github.com/MiragePrivacy/escrow/pull/38) uses a different key set from the [November 4 beta SGX ceremony](crates/sgx-ceremony/releases/beta-20261104.json). When integrating, use the proving key, verifier and proof fixtures from the same circuit revision and setup. See [Beta SGX ceremony](#beta-sgx-ceremony) for the setup procedure and [Native ETH stack](NATIVE_ETH_STACK.md) for optimization measurements.
+
+## Development history
+
+The figures below capture several stages of development. The direct-Keccak counts and seeded-setup measurements describe earlier builds. The checkout and its pinned keys determine the constraints and artifact compatibility for any particular release.
 
 ## Build order
 
@@ -42,7 +39,7 @@ H[d].number            -> bondStartBlock < n <= bondDeadline
 statement context      -> keccak -> the two public signals
 ```
 
-The setup is `circuit_specific_setup` with a seeded RNG, which spec 18.2 marks
+The early benchmarks used `circuit_specific_setup` with a seeded RNG, which spec 18.2 marks
 as a placeholder for a multiparty Phase 2. The verifier is structurally
 identical either way, so the size and gas figures hold; only the key's
 provenance differs.
@@ -104,9 +101,11 @@ negative tests. Worth knowing because the shapes recur:
   the relation's own obligation, and without it `0x82 0x00 0x01` and `0x01` both
   encode 1 while the right-alignment reads them a byte apart.
 
-### Proving time leaks the asset kind
+### Proving time in the direct-Keccak prototype
 
-**This is a release gate, not a detail.** Spec 12.9 requires the native path
+The figures in this section describe the earlier direct-Keccak circuits. The [Keccacheck benchmark](NATIVE_ETH_STACK.md#host-benchmark-2026-10-01) reports separate host measurements for the later implementation.
+
+In the prototype, proving time was a release gate. Spec 12.9 requires the native path
 cost the same as the ERC-20 path, because a settlement whose proving time
 identifies its asset kind splits the anonymity set: an observer timing a
 `collect` learns whether it was ETH or a token before any other analysis.
@@ -253,9 +252,9 @@ the 795k per node is ~153k per block times five blocks plus selection overhead.
 That is a gadget-level project against a primitive already checked against
 ZoKrates' reference, not a bounds change.
 
-### What is not done
+### Open items from the direct-Keccak prototype
 
-- **No exported verifier.** `contracts/` holds the ERC-20 verifier only.
+- **Verifier export.** The prototype initially exported only the ERC-20 verifier. This repository now contains both the [ERC-20 verifier](contracts/Verifier.sol) and the [native ETH verifier](contracts/NativeVerifier.sol), with [ERC-20](contracts/proof.json) and [native](contracts/native_proof.json) proof fixtures.
 - **Bounds not re-frozen.** `NativeBounds::default()` still carries the reasoned
   values, and every bare send fits them: transaction 122 against 512, receipt
   393 against 512, node 532 against 544, depth 3 against 4. The node figure
