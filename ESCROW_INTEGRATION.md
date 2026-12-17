@@ -1,13 +1,13 @@
-# Integrating circuit verification into EscrowERC20
+# Historical design for Groth16 verification in EscrowERC20
 
-Draft. Describes replacing the plaintext receipt-proof path in `EscrowERC20`
-with the Groth16 verifier measured at 222,707 gas, and states what is blocked
-until the circuit reaches spec step 5.
+The [implemented ERC-20 escrow](https://github.com/MiragePrivacy/escrow/blob/01baf949900eee6e359f95470b33c4286af4f3eb/src/EscrowERC20.sol) accepts a Groth16 proof, two public signals and a witness block number. It recomputes the expected signals and verifies the proof before reimbursement. For the receipt and ancestry checks performed by the circuit, see the [settlement circuit overview](README.md).
+
+This design note preserves the original migration proposal. Its Solidity sketches, gas estimates and release gates refer to that prototype.
 
 ## 1. What changes
 
-`EscrowERC20.collect` currently proves a Transfer happened by parsing it
-on-chain:
+The earlier `EscrowERC20.collect` proved a transfer happened by parsing the receipt
+onchain:
 
 ```solidity
 function collect(ReceiptProof calldata proof, uint256 targetBlockNumber) external {
@@ -267,9 +267,9 @@ node, walking nibbles, decoding RLP in EVM code. An earlier draft of this
 document treated calldata as a major term. It is not, and the drop to a fixed
 264 bytes is a minor benefit rather than a headline one.
 
-## 6. What blocks this today
+## 6. Release gates at the time of the proposal
 
-**The circuit is step 2 of spec 25, not step 5.** From
+**The prototype had reached step 2 of spec 25.** The following excerpt describes that revision of
 `crates/relation/src/lib.rs`:
 
 > Not wired: the delayed-witness ancestry chain (12.7), which is step 5.
@@ -277,9 +277,7 @@ document treated calldata as a major term. It is not, and the drop to a fixed
 The transaction block is public in this build. Spec 5.3 marks that testnet-only,
 and 12.11 makes temporal anonymity a hard release gate. Concretely: an observer
 who sees `collect` learns the exact block containing the settlement, which
-usually narrows the candidate set to a handful of transfers. **This integration
-is therefore mergeable behind a flag or on a testnet, and is not
-mainnet-shippable until 12.7 lands.**
+usually narrows the candidate set to a handful of transfers. At the time of this proposal, that limited the prototype to testnet until the ancestry checks landed.
 
 The ancestry chain is what fixes it. `H[0]` is the public witness header, `H[d]`
 is the private settlement header, and the circuit proves the parent-hash chain
@@ -294,13 +292,12 @@ Two smaller gaps:
   groups payouts by asset. `EscrowERC20` is single-row, so `rowIndex` is
   constant 0 above. `EscrowBatch` is the multi-row case and needs the grouping
   logic; it is a separate piece of work.
-- **Native ETH.** The native relation now exists — `NativeCircuit` in
+- **Native ETH.** The prototype already included `NativeCircuit` in
   `crates/relation/src/native.rs`, a second MPT array over the transaction trie
-  plus a `status == 1` check on the receipt. It is **not** ready for
-  `EscrowNative` to embed. Spec 12.9 requires it cost the same as the ERC-20
-  path, and it does not: 17.8M constraints against 10.4M, so proving time
-  identifies the asset kind and splits the anonymity set. It also has no mainnet
-  fixtures and no exported verifier yet. See the README's "Native ETH" section.
+  plus a `status == 1` check on the receipt. The early direct-Keccak relations had different costs,
+  17.8M constraints for native and 10.4M for ERC-20. This raised a timing concern
+  during the design review. At that stage it lacked mainnet
+  fixtures and a verifier export. The [native verifier](contracts/NativeVerifier.sol) and [native proof fixture](contracts/native_proof.json) are now available.
 
 ## 7. Test coverage of the success path
 
@@ -361,9 +358,9 @@ escrow's external interface and need nomad coordination.
 Size is no longer a sequencing constraint: every contract shrinks, so the batch
 work does not need a size decision before it starts.
 
-## 9. Summary
+## 9. Original estimates
 
-| | Today | After |
+| | Plaintext prototype | Projected Groth16 integration |
 |---|---|---|
 | Settlement visible in calldata | yes | no |
 | Token, recipient, amount in storage | yes | commitment only |
@@ -381,6 +378,4 @@ The plaintext path is expensive in execution and in code size, because verifying
 a receipt on-chain means both storing the code to parse it and running that
 code. Calldata turned out to be a minor term, under 3% of the total.
 
-The single blocker is the step-5 ancestry chain: without it the settlement block
-stays public and spec 12.11's anonymity gate fails. Everything else is
-implementation work.
+The proposal depended on adding the step-5 ancestry chain. The implemented circuits now prove ancestry from the public witness block to the private delivery block.
